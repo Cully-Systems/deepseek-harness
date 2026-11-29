@@ -48,6 +48,8 @@ An `emit` entry may declare `resources`, readers keyed by `TypertResourceMap` ki
 
 The Host entry registers an independent allowlist listener set and queue for each Client stream. It rejects non-JSON ordinary-event arguments before enqueueing. For a waterfall, it projects only the top-level Agent identity and JSON request fields; a Client result must also be lossless JSON, while `next()` delegates to the following Host listener. Each scoped waterfall request must carry its routed Agent directly as `request.agent`; the Host rejects a missing or mismatched identity before forwarding. The source attaches all listeners synchronously before `ctx.typertGateway.registerRemoteEvents()` exposes Gateway's internal `$events` logical stream, so its first `ready` item proves that incremental delivery is active and carries the Host home for Client path display. Withdrawing the registration aborts active streams.
 
+For a correlated native approval or a keyed question, the Host source emits api-remotes/owner-interaction-selected after the Gateway selects the owner delivery. It binds the exact Agent and native approval audit ID or question call ID to the winning delivery. This process-local observation is outside the forwarding allowlist and carries neither answer text nor a committed receipt.
+
 The payload-free `schedule/changed` event invalidates Schedule task queries; Clients re-read after a notification and reconnect. The payload-free `permission-presets/catalog-changed` event invalidates the process catalog. A Client subscribes before its first `permissionPresets.catalog()` read and re-reads the complete snapshot after a notification; the event carries no catalog state and changes no Session sequence.
 
 <a id="build-boundary"></a>

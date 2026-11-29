@@ -738,6 +738,7 @@ describe('Gateway forwarded events for non-owner Peers', () => {
       event: 'fixture/ask',
       request: { question: 'q', agent: subject },
       context: { value: agentCtx, subject, agentId: 'agent-1' },
+      captureOwnerSelection: true,
       resolve: settled,
       reject: settled,
     })

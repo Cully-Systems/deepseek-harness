@@ -89,6 +89,10 @@ The system-prompt contribution `approval:policy` states the complete current mea
 
 `request()` appends `approval/asked` with the request identity and tool, then `approval/decided` with the closed outcome; the exact appended fields live in [`src/index.ts`](src/index.ts). Both are log-only.
 
+Mediated approval requires the original operation owner to supply a separate Host-only scope witness with the exact effective operation, parameters, resource/provider scope and a live predicate. The service captures it outside the borrowed request. Existing ordinary and localized sandbox approval callers remain native-UI-only until reviewed and explicitly opted in. A scope witness is not a confirmation or grant.
+
+The Host-only captureForwardedAuditId method correlates the current forwarded waterfall with the service-issued audit ID without changing the borrowed request. Capture is once per active invocation; it does not authorize an answer or establish that the decision was committed.
+
 </details>
 
 -----

@@ -6,8 +6,13 @@ import type {
   TypertRemoteEventSource,
 } from '@deepseek-ai/dsh-api-gateway'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import ApprovalService from '@deepseek-ai/dsh-user-approval'
+import type { TypertRemoteOwnerSelection } from '@deepseek-ai/dsh-api-gateway'
 import { describe, expect, it } from 'vitest'
-import { apply, inject } from '../src/index.ts'
+import { apply, inject, type OwnerInteractionSelection } from '../src/index.ts'
 
 interface GatewayProbe {
   source: TypertRemoteEventSource | undefined
@@ -267,6 +272,133 @@ describe('Remote event Host source', () => {
     const done = iterator.next()
     abort.abort()
     await expect(done).resolves.toEqual({ done: true, value: undefined })
+    await ctx.fiber.dispose()
+  })
+
+  it('correlates the real ApprovalService ask id through the original scoped event', async () => {
+    const { ctx, gateway } = await setup()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(ApprovalService)
+    const session = ctx.sessions.create()
+    session.append('turn/start', { turn: 1 })
+    const agent = { id: 'approval-fixture', ctx: ctx.extend(), session } as Agent
+    const signal = new AbortController()
+    const iterator = sourceOf(gateway)(signal.signal)[Symbol.asyncIterator]()
+    const observed: OwnerInteractionSelection[] = []
+    ctx.on('api-remotes/owner-interaction-selected', value => { observed.push(value) })
+    const request = Object.freeze({ agent, toolName: 'echo' })
+    const pending = ctx.approval.request(request)
+    const dispatch = invocationOf((await iterator.next()).value)
+    const asked = session.snapshotEvents().find(event => event.type === 'approval/asked')
+    expect(asked?.type).toBe('approval/asked')
+    if (asked?.type !== 'approval/asked') throw new Error('missing native audit ask')
+    expect(dispatch.request).toBe(request)
+    expect(dispatch.context.approvalAuditId).toBe(asked.data.id)
+    expect(dispatch.captureOwnerSelection).toBe(true)
+    expect(dispatch.request).not.toHaveProperty('approvalAuditId')
+    const winner = {
+      eventId: 'event-fixture' as TypertRemoteOwnerSelection['eventId'],
+      clientId: 'client-fixture' as TypertRemoteOwnerSelection['clientId'],
+      peerId: 'peer-fixture' as TypertRemoteOwnerSelection['peerId'],
+    }
+    dispatch.resolve({ kind: 'result', value: 'allowed-once', ownerSelection: winner })
+    await expect(pending).resolves.toBe('allowed-once')
+    expect(observed).toEqual([{ agent, native: { kind: 'approval', id: asked.data.id }, winner }])
+    const decided = session.snapshotEvents().find(event => event.type === 'approval/decided')
+    expect(decided?.data).toEqual({ id: asked.data.id, outcome: 'allowed-once' })
+    const done = iterator.next()
+    signal.abort()
+    await done
+    await ctx.fiber.dispose()
+  })
+
+  it('does not mediate an ordinary native approval merely because it has a call id', async () => {
+    const { ctx, gateway } = await setup()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(ApprovalService)
+    const session = ctx.sessions.create()
+    session.append('turn/start', { turn: 1 })
+    const agent = { id: session.id, ctx: ctx.extend(), session } as Agent
+    const signal = new AbortController()
+    const iterator = sourceOf(gateway)(signal.signal)[Symbol.asyncIterator]()
+    const request = Object.freeze({ agent, toolName: 'echo', callId: 'fixture-call' as import('@deepseek-ai/dsh-llm').ToolCallId,
+      reason: 'fixture summary' })
+    const pending = ctx.approval.request(request)
+    const dispatch = invocationOf((await iterator.next()).value)
+    expect(dispatch.context.approvalAuditId).toBeDefined()
+    expect(dispatch.hostInteraction).toBeUndefined()
+    expect(dispatch.request).toBe(request)
+    dispatch.resolve({ kind: 'result', value: 'rejected' })
+    await expect(pending).resolves.toBe('rejected')
+    const done = iterator.next()
+    signal.abort()
+    await done
+    await ctx.fiber.dispose()
+  })
+
+  it('distinguishes a selected approval from the native decision when cancellation wins', async () => {
+    const { ctx, gateway } = await setup()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(ApprovalService)
+    const session = ctx.sessions.create()
+    session.append('turn/start', { turn: 1 })
+    const agent = { id: 'approval-cancel-fixture', ctx: ctx.extend(), session } as Agent
+    const streamSignal = new AbortController()
+    const requestSignal = new AbortController()
+    const iterator = sourceOf(gateway)(streamSignal.signal)[Symbol.asyncIterator]()
+    const observed: OwnerInteractionSelection[] = []
+    ctx.on('api-remotes/owner-interaction-selected', value => { observed.push(value) })
+    const pending = ctx.approval.request({ agent, toolName: 'echo', signal: requestSignal.signal })
+    const dispatch = invocationOf((await iterator.next()).value)
+    const winner = {
+      eventId: 'event-fixture' as TypertRemoteOwnerSelection['eventId'],
+      clientId: 'client-fixture' as TypertRemoteOwnerSelection['clientId'],
+      peerId: 'peer-fixture' as TypertRemoteOwnerSelection['peerId'],
+    }
+    dispatch.resolve({ kind: 'result', value: 'allowed-once', ownerSelection: winner })
+    requestSignal.abort()
+    await expect(pending).resolves.toBe('cancelled')
+    expect(observed).toHaveLength(1)
+    expect(session.snapshotEvents().find(event => event.type === 'approval/decided')?.data)
+      .toEqual({ id: observed[0]!.native.id, outcome: 'cancelled' })
+    const done = iterator.next()
+    streamSignal.abort()
+    await done
+    await ctx.fiber.dispose()
+  })
+
+  it('selects only keyed question observations and never converts them to the business result', async () => {
+    const { ctx, gateway } = await setup()
+    const signal = new AbortController()
+    const iterator = sourceOf(gateway)(signal.signal)[Symbol.asyncIterator]()
+    const agent = { id: 'question-fixture', ctx: ctx.extend() }
+    const target = scopeTarget(ctx, agent)
+    const observed: OwnerInteractionSelection[] = []
+    ctx.on('api-remotes/owner-interaction-selected', value => { observed.push(value) })
+    const winner = {
+      eventId: 'event-fixture' as TypertRemoteOwnerSelection['eventId'],
+      clientId: 'client-fixture' as TypertRemoteOwnerSelection['clientId'],
+      peerId: 'peer-fixture' as TypertRemoteOwnerSelection['peerId'],
+    }
+    const legacy = waterfallRaw(ctx, target, 'user-questions/request', [{ agent, questions: [] }], () => Promise.resolve('fallback'))
+    const legacyDispatch = invocationOf((await iterator.next()).value)
+    expect(legacyDispatch.captureOwnerSelection).toBeUndefined()
+    legacyDispatch.resolve({ kind: 'result', value: 'legacy' })
+    await expect(legacy).resolves.toBe('legacy')
+    expect(observed).toEqual([])
+    const keyed = waterfallRaw(ctx, target, 'user-questions/request', [{ agent, questions: [], wait: { callId: 'call-1', timed: true } }], () => Promise.resolve('fallback'))
+    const keyedDispatch = invocationOf((await iterator.next()).value)
+    expect(keyedDispatch.captureOwnerSelection).toBe(true)
+    const answer = { answers: [{ id: 'scope', selected: ['yes'] }] }
+    keyedDispatch.resolve({ kind: 'result', value: answer, ownerSelection: winner })
+    await expect(keyed).resolves.toBe(answer)
+    expect(observed).toEqual([{ agent, native: { kind: 'question', id: 'call-1' }, winner }])
+    const done = iterator.next()
+    signal.abort()
+    await done
     await ctx.fiber.dispose()
   })
 

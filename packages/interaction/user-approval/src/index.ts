@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-user-approval
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -148,6 +149,56 @@ export interface ApprovalRequest extends ApprovalRequestEvent {
   readonly signal?: AbortSignal
 }
 
+/**
+ * Optional Host-only scope witness from the actual operation owner.
+ * Supplying this does not grant approval. A producer must show its complete
+ * effective operation and attest the same operation remains pending. Ordinary
+ * callers (including sandbox escalation and unqualified pipeline asks) do not
+ * opt in. Never take this witness from the approval request's wire fields.
+ */
+export interface ApprovalOperationScope {
+  /** Bounded lossless JSON of the complete owner-reviewed operation. */
+  readonly operationJson: string
+  /** True only while this exact operation, provider and effective scope are current. */
+  readonly current: () => boolean
+}
+
+function captureOperationScope(req: ApprovalRequest, scope: ApprovalOperationScope | undefined):
+  (() => string | undefined) | undefined {
+  if (scope === undefined || req.callId === undefined || req.displayReason !== undefined) return undefined
+  try {
+    const operationJson = scope.operationJson
+    const current = scope.current.bind(scope)
+    if (typeof operationJson !== 'string' || Buffer.byteLength(operationJson) > 12_288) return undefined
+    const value: unknown = JSON.parse(operationJson)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)
+      || JSON.stringify(value) !== operationJson) return undefined
+    const operation = value as Record<string, unknown>
+    // A digest alone, generic tool name or reason cannot stand in for the
+    // exact operation presented to the trusted confirmer.
+    if (Object.keys(operation).sort().join(',') !== 'callId,effect,operationRef,parameters,scope,sessionId,toolName,version'
+      || operation.version !== 1 || operation.callId !== req.callId
+      || operation.sessionId !== req.agent.session.id || operation.toolName !== req.toolName
+      || typeof operation.operationRef !== 'string' || !operation.operationRef.trim()
+      || typeof operation.effect !== 'string' || !operation.effect.trim()
+      || typeof operation.scope !== 'object' || operation.scope === null
+      || Array.isArray(operation.scope) || Object.keys(operation.scope).length === 0
+      || typeof operation.parameters !== 'object' || operation.parameters === null) return undefined
+    const session = req.agent.session
+    const callId = req.callId
+    const toolName = req.toolName
+    return () => {
+      try {
+        return req.agent.session === session && req.callId === callId && req.toolName === toolName
+          && req.signal?.aborted !== true && current() === true && scope.operationJson === operationJson
+          ? operationJson : undefined
+      } catch (_error: unknown) { return undefined }
+    }
+  } catch (_error: unknown) {
+    return undefined
+  }
+}
+
 /** Plugin config. All optional — `static Config` supplies the defaults. */
 export interface Config {
   /**
@@ -172,6 +223,15 @@ export class ApprovalService extends Service {
   })
 
   private approvalProjectionHandle!: ProjectionHandle<ApprovalState>
+  private readonly forwardedAudit = new AsyncLocalStorage<{
+    readonly request: ApprovalRequest
+    readonly session: Session
+    readonly id: ApprovalRequestId
+    readonly signal: AbortSignal | undefined
+    readonly operationScope: (() => string | undefined) | undefined
+    active: boolean
+    captured: boolean
+  }>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'approval')
@@ -235,11 +295,12 @@ export class ApprovalService extends Service {
    * authoritative append cannot reject the request or suppress its matching
    * audit event.
    * @param req - the pending decision (agent, tool identity, reason, signal).
+   * @param operationScope - optional exact Host-only operation witness, not part of the forwarded request.
    * @returns the closed outcome; `'allowed-once'` is the only grant.
    * @throws when no turn is open or either audit event fails before the session
    *   append commit point.
    */
-  async request(req: ApprovalRequest): Promise<ApprovalOutcome> {
+  async request(req: ApprovalRequest, operationScope?: ApprovalOperationScope): Promise<ApprovalOutcome> {
     const session = req.agent.session
     if (!this.approvalStateOf(session).turnOpen) {
       throw new Error(
@@ -255,9 +316,47 @@ export class ApprovalService extends Service {
       ...req.callId !== undefined ? { callId: req.callId } : {},
       ...req.reason !== undefined ? { reason: req.reason } : {},
     })
-    const outcome = await this.decide(req, session)
+    const audit = { request: req, session, id, signal: req.signal, active: true, captured: false,
+      operationScope: captureOperationScope(req, operationScope) }
+    let outcome: ApprovalOutcome
+    try {
+      outcome = await this.forwardedAudit.run(audit, () => this.decide(req, session))
+    } finally {
+      audit.active = false
+    }
     session.append('approval/decided', { id, outcome })
     return outcome
+  }
+
+  /**
+   * Capture correlation and the live decision predicate inside the original dispatch.
+   * @param request - exact borrowed native request.
+   * @returns Host-only audit identity and current eligibility, not authority.
+   */
+  captureForwardedAudit(request: object): {
+    readonly id: ApprovalRequestId
+    readonly current: () => boolean
+    readonly operationScope?: () => string | undefined
+  } | undefined {
+    const audit = this.forwardedAudit.getStore()
+    if (audit === undefined || !audit.active || audit.captured
+      || audit.request !== request || audit.signal?.aborted) return undefined
+    audit.captured = true
+    return {
+      id: audit.id,
+      ...(audit.operationScope === undefined ? {} : {
+        operationScope: () => audit.active ? audit.operationScope?.() : undefined,
+      }),
+      current: () => audit.active && audit.signal?.aborted !== true
+        && audit.request.agent.session === audit.session
+        && this.approvalStateOf(audit.session).turnOpen
+        && this.effectivePolicy(audit.session) === 'ask',
+    }
+  }
+
+  /** Host-only, one capture in the actual scoped dispatch; correlation is not authority. */
+  captureForwardedAuditId(request: object): ApprovalRequestId | undefined {
+    return this.captureForwardedAudit(request)?.id
   }
 
   /**

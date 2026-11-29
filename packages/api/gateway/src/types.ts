@@ -4,8 +4,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { PeerScope, RemoteUplinkWindow, TypertResourceReader } from '@deepseek-ai/dsh-typert-protocol'
-import type { RemoteEventAgentId, RemoteEventHostInfo } from './stream-protocol.ts'
+import type { PeerId, PeerScope, RemoteUplinkWindow, TypertResourceReader } from '@deepseek-ai/dsh-typert-protocol'
+import type { RemoteEventAgentId, RemoteEventClientId, RemoteEventHostInfo, RemoteEventId } from './stream-protocol.ts'
 
 /** One Remote method request after a carrier has decoded its envelope. */
 export interface InvokeRemoteRequest {
@@ -50,11 +50,90 @@ export interface TypertRemoteEventContext {
   readonly subject: object
   /** Agent identity read directly from the scoped event subject. */
   readonly agentId: string
+  /** Host-only service-issued approval correlation, not part of the wire frame. */
+  readonly approvalAuditId?: string
+}
+
+/**
+ * Host-only identity of the owner delivery that won a forwarded waterfall.
+ * Selection does not establish the consumer's committed result.
+ */
+export interface TypertRemoteOwnerSelection {
+  readonly eventId: RemoteEventId
+  readonly clientId: RemoteEventClientId
+  readonly peerId: PeerId
+}
+
+/** Current native interaction identity supplied by the owning Host service. */
+export interface TypertHostInteraction {
+  readonly kind: 'approval' | 'question'
+  readonly id: string
+  readonly sessionId: string
+  /** Return the current live Session cursor, or undefined when mediation is unavailable. */
+  readonly cursor: () => number | undefined
+  /** Required for approval mediation: original native operation owner scope. */
+  readonly approvalScope?: () => string | undefined
+  /** Validate a detached candidate using the owner's closed answer vocabulary. */
+  readonly accepts: (value: unknown) => boolean
+}
+
+/** Exact Host-only review of one pending owner delivery. The object is an opaque capability. */
+export interface HostInteractionReview {
+  readonly subject: object
+  readonly agentId: string
+  readonly sessionId: string
+  readonly nativeId: string
+  readonly kind: 'approval' | 'question'
+  readonly eventId: RemoteEventId
+  readonly clientId: RemoteEventClientId
+  readonly cursor: number
+  readonly bodyJson: string
+  readonly expiresAt: number
+}
+
+/** Immutable submission to the registered trusted confirmation and reservation verifier. */
+export interface HostInteractionIntent {
+  readonly review: HostInteractionReview
+  readonly requestId: string
+  readonly confirmationDigest: string
+  readonly reservationDigest: string
+  readonly answerJson: string
+}
+
+/** Local verified permit, issued only by the registered authority, never deserialized from a tool call. */
+export interface HostInteractionPermit {
+  readonly intent: HostInteractionIntent
+  readonly signal: AbortSignal
+  readonly expiresAt: number
+}
+
+/** One trusted in-process owner authority. Verify current scope and a new durable reservation synchronously. */
+export interface HostInteractionAuthority {
+  readonly signal: AbortSignal
+  readonly mayReview: (review: HostInteractionReview) => boolean
+  readonly verify: (intent: HostInteractionIntent) => HostInteractionPermit | undefined
+}
+
+/** Attribution of the mediated native winner, not an owner Peer or a durable settlement receipt. */
+export interface TypertMediatedSelection {
+  readonly eventId: RemoteEventId
+  readonly clientId: RemoteEventClientId
+  readonly requestId: string
+  readonly reservationDigest: string
+}
+
+/** Host-only capability returned to the sole registered authority. Not a Remote endpoint. */
+export interface HostInteractionPort {
+  readonly prepare: (subject: object, nativeId: string, clientId: RemoteEventClientId) => HostInteractionReview | undefined
+  readonly consume: (intent: HostInteractionIntent) =>
+    | { readonly status: 'selected'; readonly selection: TypertMediatedSelection }
+    | { readonly status: 'refused' | 'unknown' }
+  readonly dispose: () => void
 }
 
 /** Result returned from a Client waterfall, or delegation back to the Host chain. */
 export type TypertRemoteEventOutcome =
-  | { readonly kind: 'result'; readonly value: unknown }
+  | { readonly kind: 'result'; readonly value: unknown; readonly ownerSelection?: TypertRemoteOwnerSelection; readonly mediatedSelection?: TypertMediatedSelection }
   | { readonly kind: 'next' }
 
 /**
@@ -68,6 +147,10 @@ export interface TypertRemoteEventInvocation {
   /** Sole request argument before the waterfall's `next()` callback. */
   readonly request: object
   readonly context: TypertRemoteEventContext
+  /** Request Host-only selection metadata; it never enters a Client frame. */
+  readonly captureOwnerSelection?: true
+  /** A native service's explicitly eligible Host-only mediation seam. */
+  readonly hostInteraction?: TypertHostInteraction
   /** Resume the source's Cordis listener with a Client result or `next()`. */
   readonly resolve: (outcome: TypertRemoteEventOutcome) => void
   /** Reject the source's Cordis listener after cancellation, transport failure, or Client rejection. */
@@ -163,6 +246,14 @@ export interface TypertGateway {
 
   /** @returns detached metadata for all unsettled forwarded events in arrival order. */
   getPendingRemoteEvents(): readonly PendingRemoteEventInfo[]
+
+  /**
+   * Install one trusted local authority and return a private capability.
+   * No registration exists by default; none of these operations is a Remote method.
+   * @param authority - existing owner confirmation and reservation verifier.
+   * @returns capability whose disposal invalidates every outstanding review.
+   */
+  registerHostInteractionAuthority(authority: HostInteractionAuthority): HostInteractionPort
 
   /**
    * Register the application-selected forwarded-event source.

@@ -36,6 +36,10 @@ export {
 } from './errors.ts'
 export type { SessionLocation } from './errors.ts'
 export {
+  interactionEventDigest, interactionHeaderDigest, readClosedInteractionEvent, flushAndReadClosedInteractionEvent,
+  type ClosedInteractionEventExpectation, type ClosedInteractionEventReadback,
+} from './interaction-readback.ts'
+export {
   assertContiguous,
   assertStoredId,
   assertVersion,

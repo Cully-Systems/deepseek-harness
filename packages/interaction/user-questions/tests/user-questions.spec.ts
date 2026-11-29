@@ -638,6 +638,102 @@ describe('late replies', () => {
     }, { surfaceOp: 'append' })
   }
 
+  it('only attests the exact open native question and offered ordinary choices', async () => {
+    const ctx = await timedContext()
+    const agent = liveAgent('mediated-native-foreground')
+    ctx.agents.enter(agent, undefined)
+    askInLog(agent, timedCallId)
+    const answer = Promise.withResolvers<AskUserQuestionAnswer>()
+    let forwarded: AskUserQuestionRequest | undefined
+    registerAnswerer(ctx, { ask: request => { forwarded = request; return answer.promise } })
+    const pending = ctx.userQuestions.askTimed({ agent, questions: timedQuestions }, timedCallId, 5_000)
+    expect(forwarded).toBeDefined()
+    expect(ctx.userQuestions.captureForwardedQuestion({ ...forwarded })).toBeUndefined()
+    const gate = ctx.userQuestions.captureForwardedQuestion(forwarded!)!
+    expect(gate.current()).toBe(true)
+    const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
+    expect(gate.accepts(batch)).toBe(true)
+    for (const invalid of [
+      { answers: [{ id: 'other', selected: ['Tool only'] }] },
+      { answers: [{ id: 'scope', selected: ['Always allow'] }] },
+      { answers: [{ id: 'scope', selected: ['Tool only', 'Tool only'] }] },
+      { answers: [{ id: 'scope', selected: ['Tool only'], custom: 'anything' }] },
+      { answers: [] }, { ...batch, approved: true },
+    ]) expect(gate.accepts(invalid)).toBe(false)
+    answer.resolve(batch)
+    await expect(pending).resolves.toEqual(batch)
+    expect(gate.current()).toBe(false)
+    expect(ctx.userQuestions.captureForwardedQuestion(forwarded!)).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it.each(['success','no-confirmation','different-answer','wrong-reservation','stale-cursor','ui-first','ui-during-verify','revoked','expired','wrong-permit','steer-throws'] as const)
+  ('binds a one-time Host confirmed continued reply to the actual native queue: %s', async scenario => {
+    const ctx = await timedContext()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    const agent = liveAgent('continued-confirmed-fixture')
+    ctx.agents.enter(agent, undefined)
+    askInLog(agent, timedCallId)
+    continueInLog(agent, timedCallId)
+    const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
+    const answerJson = JSON.stringify(batch)
+    const requestId = '00000000-0000-4000-8000-000000000091'
+    const life = new AbortController()
+    let issued: { review: object; answerJson: string; requestId: string; confirmationDigest: string; reservationDigest: string } | undefined
+    let verifies = 0
+    const port = ctx.userQuestions.registerContinuedInteractionAuthority({
+      signal: life.signal,
+      mayReview: review => review.agent === agent,
+      verify: intent => {
+        verifies++
+        // Simulates ONLY the trusted local issuer, never a caller approval flag.
+        const original = issued
+        issued = undefined
+        if (original === undefined || original.review !== intent.review || original.answerJson !== intent.answerJson
+          || original.requestId !== intent.requestId || original.confirmationDigest !== intent.confirmationDigest
+          || original.reservationDigest !== intent.reservationDigest) return undefined
+        if (scenario === 'ui-during-verify') ctx.userQuestions.answer(agent, timedCallId, batch)
+        if (scenario === 'revoked') life.abort()
+        return {
+          intent: scenario === 'wrong-permit' ? { ...intent } : intent,
+          signal: life.signal, expiresAt: scenario === 'expired' ? 0 : intent.review.expiresAt,
+        }
+      },
+    })
+    onTestFinished(port.dispose)
+    expect(() => ctx.userQuestions.registerContinuedInteractionAuthority({
+      signal: life.signal, mayReview: () => true, verify: () => undefined,
+    })).toThrow()
+    expect(port.prepare(agent, ToolCallId('other-call'))).toBeUndefined()
+    const review = port.prepare(agent, timedCallId)!
+    expect(review).toBeDefined()
+    expect(review.sessionId).toBe(agent.session.id)
+    expect(review.bodyJson).toBe(JSON.stringify(timedQuestions))
+    const intent = { review, requestId, confirmationDigest: 'a'.repeat(64), reservationDigest: 'b'.repeat(64), answerJson }
+    if (scenario !== 'no-confirmation') issued = { ...intent }
+    expect(port.consume({ ...intent, review: { ...review } })).toEqual({ status: 'refused' })
+    expect(verifies).toBe(0)
+    if (scenario === 'stale-cursor') agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    if (scenario === 'ui-first') ctx.userQuestions.answer(agent, timedCallId, batch)
+    if (scenario === 'steer-throws') agent.steer.mockImplementationOnce(() => { throw Error('fixture lost native reply') })
+    const result = port.consume({ ...intent,
+      answerJson: scenario === 'different-answer' ? JSON.stringify({ answers: [{ id: 'scope', selected: ['Always allow'] }] }) : answerJson,
+      reservationDigest: scenario === 'wrong-reservation' ? 'c'.repeat(64) : intent.reservationDigest,
+    })
+    expect(port.consume(intent)).toEqual({ status: 'refused' })
+    if (scenario === 'success') {
+      const native = agent.steer.mock.calls[0]![0]
+      expect(result).toEqual({ status: 'queued', requestId, reservationDigest: intent.reservationDigest, messageId: native.id })
+      expect(agent.steer).toHaveBeenCalledOnce()
+      expect(port.prepare(agent, timedCallId)).toBeUndefined()
+      expect(() => ctx.userQuestions.answer(agent, timedCallId, batch)).toThrow(expect.objectContaining({ code: 'REPLY_QUEUED' }))
+      expect(agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === native.id)).toBe(false)
+    } else {
+      expect(result.status).toBe(scenario === 'steer-throws' ? 'unknown' : 'refused')
+      expect(agent.steer).toHaveBeenCalledTimes(['ui-first','ui-during-verify','steer-throws'].includes(scenario) ? 1 : 0)
+    }
+  })
+
   it('steers an answer into a continued question and closes it once the reply is admitted', async () => {
     const ctx = await timedContext()
     const agent = liveAgent('late-answer')
@@ -658,6 +754,50 @@ describe('late replies', () => {
     agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [steered] })
     agent.session.append('user/message', steered, { surfaceOp: 'append' })
     expect(ctx.userQuestions.answer(agent, timedCallId, batch)).toBe(false)
+    await ctx.fiber.dispose()
+  })
+
+  it('reports the exact generated message only after a successful native steer', async () => {
+    const ctx = await timedContext()
+    const agent = liveAgent('late-native-receipt')
+    ctx.agents.enter(agent, undefined)
+    askInLog(agent, timedCallId)
+    continueInLog(agent, timedCallId)
+    const selected = vi.fn()
+    ctx.on('user-questions/reply-queued', selected)
+    const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
+
+    expect(ctx.userQuestions.answer(agent, timedCallId, batch)).toBe(true)
+    const steered = agent.steer.mock.calls[0]![0]
+    expect(selected).toHaveBeenCalledExactlyOnceWith({
+      agent, callId: timedCallId, messageId: steered.id,
+    })
+    expect(agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === steered.id)).toBe(false)
+    expect(() => ctx.userQuestions.answer(agent, timedCallId, batch))
+      .toThrow(expect.objectContaining({ code: 'REPLY_QUEUED' }))
+    expect(selected).toHaveBeenCalledOnce()
+    agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [steered] })
+    agent.session.append('user/message', steered, { surfaceOp: 'append' })
+    expect(agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === steered.id)).toBe(true)
+    expect(ctx.userQuestions.answer(agent, timedCallId, batch)).toBe(false)
+    expect(selected).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
+
+  it('does not report failed native steers and contains observation failures', async () => {
+    const ctx = await timedContext()
+    const agent = liveAgent('late-native-receipt-refusal')
+    ctx.agents.enter(agent, undefined)
+    askInLog(agent, timedCallId)
+    continueInLog(agent, timedCallId)
+    const selected = vi.fn(() => { throw new Error('observer fixture failure') })
+    ctx.on('user-questions/reply-queued', selected)
+    const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
+    agent.steer.mockImplementationOnce(() => { throw new Error('steer failed') })
+    expect(() => ctx.userQuestions.answer(agent, timedCallId, batch)).toThrow('steer failed')
+    expect(selected).not.toHaveBeenCalled()
+    expect(ctx.userQuestions.answer(agent, timedCallId, batch)).toBe(true)
+    expect(selected).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
   })
 

@@ -35,6 +35,11 @@ import {
   type TypertGatewayBinding,
 } from '@deepseek-ai/dsh-typert-protocol'
 import type {
+  HostInteractionAuthority,
+  HostInteractionIntent,
+  HostInteractionPort,
+  HostInteractionReview,
+  TypertMediatedSelection,
   InvokeRemoteRequest,
   PendingRemoteEventInfo,
   TypertGateway,
@@ -70,12 +75,20 @@ import {
 } from './stream-protocol.ts'
 
 export type {
+  HostInteractionAuthority,
+  HostInteractionIntent,
+  HostInteractionPort,
+  HostInteractionReview,
+  TypertMediatedSelection,
   InvokeRemoteRequest,
   PendingRemoteEventInfo,
   TypertGateway,
   TypertGatewayErrorCode,
   TypertGatewayWireStream,
   TypertRemoteEventContext,
+  TypertRemoteOwnerSelection,
+  TypertHostInteraction,
+  HostInteractionPermit,
   TypertRemoteEventDispatch,
   TypertRemoteEventFrame,
   TypertRemoteEventInvocation,
@@ -231,6 +244,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   private remoteEvents: RegisteredRemoteEventSource | undefined
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
+  private hostInteractionRegistration: object | undefined
 
   /**
    * Register the Gateway against the active Typert registry.
@@ -341,6 +355,138 @@ export class TypertGatewayService extends Service implements TypertGateway {
    */
   getPendingRemoteEvents(): readonly PendingRemoteEventInfo[] {
     return [...this.pendingRemoteEvents.values()].map(({ frame }) => ({ event: frame.event, agentId: frame.agentId }))
+  }
+
+  /**
+   * Register the sole trusted local interaction authority.
+   * @param authority - verified owner confirmation/reservation capability.
+   * @returns non-Remote port, valid only for this registration.
+   */
+  registerHostInteractionAuthority(authority: HostInteractionAuthority): HostInteractionPort {
+    if (this.hostInteractionRegistration !== undefined) {
+      throw new Error('typert gateway: Host interaction authority already registered')
+    }
+    const signal = authority.signal
+    if (signal.aborted) throw new Error('typert gateway: Host interaction authority already revoked')
+    const registration = {}
+    this.hostInteractionRegistration = registration
+    const active = (): boolean => this.hostInteractionRegistration === registration
+      && this.ctx.fiber.uid !== null && !signal.aborted
+    const dispose = (): void => {
+      signal.removeEventListener('abort', dispose)
+      if (this.hostInteractionRegistration === registration) this.hostInteractionRegistration = undefined
+    }
+    signal.addEventListener('abort', dispose, { once: true })
+    const reviews = new WeakMap<HostInteractionReview, { pending: PendingRemoteEvent; client: RemoteEventClient }>()
+    // Copy callback references from the trusted Host provider once.
+    const mayReview = authority.mayReview.bind(authority)
+    const verify = authority.verify.bind(authority)
+    const live = (pending: PendingRemoteEvent, client: RemoteEventClient): boolean =>
+      active() && this.pendingRemoteEvents.get(pending.id) === pending
+      && this.remoteEventClients.get(client.id) === client
+      && pending.deliveries.has(client) && client.answers
+      && !client.signal.aborted && !client.peer.signal.aborted
+    const body = (pending: PendingRemoteEvent): string | undefined => {
+      const projected = projectRemoteEventRequest(pending.source.request, pending.source.context.subject)
+      if (projected.signal?.aborted) return undefined
+      const native = pending.source.hostInteraction
+      let encoded: string
+      if (native?.kind === 'approval') {
+        const scope = native.approvalScope?.()
+        if (typeof scope !== 'string' || Buffer.byteLength(scope) > 12_288) return undefined
+        const operation: unknown = JSON.parse(scope)
+        if (!isRemoteJsonValue(operation) || JSON.stringify(operation) !== scope
+          || typeof operation !== 'object' || operation === null || Array.isArray(operation)) return undefined
+        // The native owner supplies the scope only to the trusted Host review;
+        // the original Client event and its request are unchanged.
+        encoded = JSON.stringify({ request: projected.request, operation })
+      } else {
+        encoded = JSON.stringify(projected.request)
+      }
+      return Buffer.byteLength(encoded) <= 16_384 ? encoded : undefined
+    }
+    return Object.freeze({
+      prepare: (subject, nativeId, clientId) => {
+        if (!active()) return undefined
+        const client = this.remoteEventClients.get(clientId)
+        if (client === undefined) return undefined
+        const candidates = [...this.pendingRemoteEvents.values()].filter(pending =>
+          pending.source.context.subject === subject && pending.source.hostInteraction?.id === nativeId
+          && live(pending, client))
+        if (candidates.length !== 1) return undefined
+        const pending = candidates[0]!
+        const native = pending.source.hostInteraction
+        if (native === undefined) return undefined
+        try {
+          const cursor = native.cursor()
+          const bodyJson = body(pending)
+          if (cursor === undefined || !Number.isSafeInteger(cursor) || cursor < 0 || bodyJson === undefined) return undefined
+          const review: HostInteractionReview = Object.freeze({
+            subject, agentId: pending.source.context.agentId, sessionId: native.sessionId,
+            nativeId: native.id, kind: native.kind, eventId: pending.id, clientId,
+            cursor, bodyJson, expiresAt: Date.now() + 60_000,
+          })
+          if (mayReview(review) !== true || !live(pending, client)
+            || native.cursor() !== cursor || body(pending) !== bodyJson) return undefined
+          reviews.set(review, { pending, client })
+          return review
+        } catch (_error: unknown) {
+          return undefined
+        }
+      },
+      consume: (supplied) => {
+        const review = supplied.review
+        const captured = reviews.get(review)
+        if (captured === undefined) return { status: 'refused' } as const
+        // This review is single-use even on refusal or verifier failure.
+        reviews.delete(review)
+        const { pending, client } = captured
+        const native = pending.source.hostInteraction
+        let intent: HostInteractionIntent
+        let value: unknown
+        try {
+          intent = Object.freeze({
+            review, requestId: supplied.requestId, confirmationDigest: supplied.confirmationDigest,
+            reservationDigest: supplied.reservationDigest, answerJson: supplied.answerJson,
+          })
+          if (!live(pending, client) || native === undefined
+            || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(intent.requestId)
+            || !/^[0-9a-f]{64}$/.test(intent.confirmationDigest)
+            || !/^[0-9a-f]{64}$/.test(intent.reservationDigest)
+            || typeof intent.answerJson !== 'string' || Buffer.byteLength(intent.answerJson) > 16_384
+            || Date.now() >= review.expiresAt) return { status: 'refused' } as const
+          value = JSON.parse(intent.answerJson)
+          if (!isRemoteJsonValue(value) || JSON.stringify(value) !== intent.answerJson || !native.accepts(value)) {
+            return { status: 'refused' } as const
+          }
+          const permit = verify(intent)
+          if (permit === undefined || permit.intent !== intent || !(permit.signal instanceof AbortSignal)
+            || !Number.isSafeInteger(permit.expiresAt) || permit.expiresAt > review.expiresAt
+            || permit.signal.aborted || Date.now() >= permit.expiresAt
+            || native.cursor() !== review.cursor || body(pending) !== review.bodyJson
+            || !native.accepts(value) || JSON.stringify(value) !== intent.answerJson) return { status: 'refused' } as const
+          // No yield or authority callback after this final exact-record/lifetime check.
+          if (!live(pending, client) || permit.signal.aborted || Date.now() >= permit.expiresAt) {
+            return { status: 'refused' } as const
+          }
+        } catch (_error: unknown) {
+          // A verifier exception is not a grant to dispatch.
+          return { status: 'unknown' } as const
+        }
+        const selection: TypertMediatedSelection = Object.freeze({
+          eventId: pending.id, clientId: client.id, requestId: intent.requestId,
+          reservationDigest: intent.reservationDigest,
+        })
+        try {
+          this.settleRemoteEvent(pending, { kind: 'result', value, mediatedSelection: selection })
+          return { status: 'selected', selection } as const
+        } catch (_error: unknown) {
+          // Once the pending record may have been consumed, never retry it.
+          return { status: 'unknown' } as const
+        }
+      },
+      dispose,
+    } satisfies HostInteractionPort)
   }
 
   /**
@@ -712,12 +858,17 @@ export class TypertGatewayService extends Service implements TypertGateway {
     const pending = this.pendingRemoteEvents.get(result.eventId)
     // Settlement and Client replacement may race the result request. Results
     // from a completed event or a superseded delivery are idempotent no-ops.
-    if (pending === undefined || !pending.deliveries.has(client)) return
+    if (pending === undefined || !pending.deliveries.has(client)
+      || client.signal.aborted || client.peer.signal.aborted) return
     this.removeRemoteEventDelivery(pending, client)
     if (result.outcome.kind === 'result') {
+      const ownerSelection = pending.source.captureOwnerSelection === true
+        ? Object.freeze({ eventId: pending.id, clientId: client.id, peerId: client.peer.id })
+        : undefined
       this.settleRemoteEvent(pending, {
         kind: 'result',
         value: result.outcome.value,
+        ...(ownerSelection === undefined ? {} : { ownerSelection }),
       })
     } else if (result.outcome.kind === 'rejected') {
       this.cancelRemoteEvent(pending, restoreRemoteEventRejection(result.outcome.error))
@@ -738,6 +889,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
   }
 
   private settleRemoteEvent(pending: PendingRemoteEvent, outcome: TypertRemoteEventOutcome): void {
+    // Only the exact live record can resolve the original continuation.
+    if (this.pendingRemoteEvents.get(pending.id) !== pending) return
     this.finishRemoteEvent(pending)
     pending.source.resolve(outcome)
   }

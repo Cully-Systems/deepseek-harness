@@ -87,6 +87,40 @@ describe('ApprovalService.request', () => {
     expect(Object.keys(appended[0]?.data ?? {}).sort()).toEqual(['id', 'toolName'])
   })
 
+  it.each(['exact','absent','bad-call','missing-scope','changed','revoked','localized'] as const)
+  ('only offers an exact complete owner-attested scope for mediation: %s', async scenario => {
+    const ctx = await mounted()
+    const { agent } = fakeAgent(ctx)
+    const req = requestOf(agent, { callId: ToolCallId('scope-call'),
+      ...(scenario === 'localized' ? {displayReason:{en:'native UI only'}} : {}) })
+    let current = true
+    const scope = {
+      operationJson: JSON.stringify({version:1,sessionId:agent.session.id,
+        callId:scenario === 'bad-call'?'other':req.callId,toolName:req.toolName,
+        operationRef:'fixture-operation',effect:'synthetic operation',
+        parameters:{value:'fixture'},scope:scenario === 'missing-scope'?{}:{provider:'fixture',resource:'fixture'}}),
+      current:()=>current,
+    }
+    const response = Promise.withResolvers<ApprovalOutcome>()
+    let captured: ReturnType<typeof ctx.approval.captureForwardedAudit>
+    ctx.on('approval/request', request => {
+      expect(request).toBe(req)
+      expect(request).not.toHaveProperty('operationJson')
+      captured=ctx.approval.captureForwardedAudit(request)
+      return response.promise
+    })
+    const pending = ctx.approval.request(req,scenario === 'absent'?undefined:scope)
+    await vi.waitFor(() => { expect(captured).toBeDefined() })
+    const initial = captured?.operationScope?.()
+    expect(initial).toBe(['exact','changed','revoked'].includes(scenario)?scope.operationJson:undefined)
+    if (scenario === 'changed') scope.operationJson=scope.operationJson.replace('synthetic operation','different operation')
+    if (scenario === 'revoked') current=false
+    if (scenario === 'changed'||scenario === 'revoked') expect(captured?.operationScope?.()).toBeUndefined()
+    response.resolve('rejected')
+    await expect(pending).resolves.toBe('rejected')
+    expect(captured?.operationScope?.()).toBeUndefined()
+  })
+
   it('borrows the exact readonly request for scoped dispatch and audit', async () => {
     const ctx = await mounted()
     const { agent, appended } = fakeAgent(ctx)
@@ -96,9 +130,13 @@ describe('ApprovalService.request', () => {
     }, { inject: ['approval'] }))
     let received: ApprovalRequest | undefined
     let carrier: unknown
+    let auditId: string | undefined
     scope.ctx.on('approval/request', function (req) {
       received = req
       carrier = carrierKeyOf(this)
+      expect(ctx.approval.captureForwardedAuditId({ ...req })).toBeUndefined()
+      auditId = ctx.approval.captureForwardedAuditId(req)
+      expect(ctx.approval.captureForwardedAuditId(req)).toBeUndefined()
       return Promise.resolve<ApprovalOutcome>('allowed-once')
     })
     const request = requestOf(agent, {
@@ -111,6 +149,8 @@ describe('ApprovalService.request', () => {
     expect(carrier).toBe(agent)
     expect(received).toBe(request)
     expect(appended).toHaveLength(2)
+    expect(auditId).toBe(appended[0]?.data['id'])
+    expect(ctx.approval.captureForwardedAuditId(request)).toBeUndefined()
     expect(appended[0]?.data).toMatchObject({
       toolName: 'scoped-tool',
       callId: 'scoped-call',
@@ -119,6 +159,46 @@ describe('ApprovalService.request', () => {
     expect(appended[1]?.data).toMatchObject({ outcome: 'allowed-once' })
     expect(appended[1]?.data['id']).toBe(appended[0]?.data['id'])
     await scopeFiber.dispose()
+  })
+
+  it('correlates overlapping uses of the same frozen request by invocation, not object identity alone', async () => {
+    const ctx = await mounted()
+    const { agent, appended } = fakeAgent(ctx)
+    const request = Object.freeze(requestOf(agent))
+    const ids: Array<string | undefined> = []
+    ctx.on('approval/request', async (req) => {
+      await Promise.resolve()
+      expect(req).toBe(request)
+      ids.push(ctx.approval.captureForwardedAuditId(req))
+      return 'allowed-once' as const
+    })
+    await expect(Promise.all([ctx.approval.request(request), ctx.approval.request(request)]))
+      .resolves.toEqual(['allowed-once', 'allowed-once'])
+    const asked = appended.filter(e => e.type === 'approval/asked').map(e => e.data['id'])
+    expect(new Set(ids).size).toBe(2)
+    expect(ids).not.toContain(undefined)
+    expect(new Set(ids)).toEqual(new Set(asked))
+  })
+
+  it('does not correlate a detached listener after cancellation', async () => {
+    const ctx = await mounted()
+    const { agent } = fakeAgent(ctx)
+    const controller = new AbortController()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const observed = Promise.withResolvers<string | undefined>()
+    ctx.on('approval/request', async (req) => {
+      entered.resolve()
+      await release.promise
+      observed.resolve(ctx.approval.captureForwardedAuditId(req))
+      return 'allowed-once' as const
+    })
+    const pending = ctx.approval.request(requestOf(agent, { signal: controller.signal }))
+    await entered.promise
+    controller.abort()
+    await expect(pending).resolves.toBe('cancelled')
+    release.resolve()
+    await expect(observed.promise).resolves.toBeUndefined()
   })
 
   it('contains an approval/asked observer throw after append and still completes the pair', async () => {

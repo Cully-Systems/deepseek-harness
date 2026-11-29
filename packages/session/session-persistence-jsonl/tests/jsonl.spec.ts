@@ -8,6 +8,9 @@ import { scheduler } from 'node:timers/promises'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import {
+  interactionEventDigest, interactionHeaderDigest, readClosedInteractionEvent, flushAndReadClosedInteractionEvent,
+} from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath,
@@ -1431,6 +1434,95 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
   })
   afterEach(async () => { await ctx.fiber.dispose() })
+
+  it('verifies an exact closed interaction event through the already-owned writer and a fresh read', async () => {
+    const m = meta('interaction-proof', '/work')
+    const events = oneTurnLog()
+    const writer = await ctx.sessionPersistence.create(m)
+    await writer.append(events)
+    const expected = {
+      sessionId: m.id, headerDigest: interactionHeaderDigest(writer.header), inheritedEventCount: 0,
+      turnStartSeq: 0, eventSeq: 1, turnEndSeq: 5,
+      eventDigest: interactionEventDigest(events[1]), turnEndDigest: interactionEventDigest(events[5]),
+    }
+    const reopened = await ctx.sessionPersistence.open(m.id, 'read')
+    expect(interactionHeaderDigest(reopened.header)).toBe(expected.headerDigest)
+    expect(interactionHeaderDigest({ ...writer.header, delegationDepth: 0 })).toBe(expected.headerDigest)
+    expect(interactionHeaderDigest({ ...writer.header, delegationDepth: 1 })).not.toBe(expected.headerDigest)
+    expect(interactionHeaderDigest({ ...writer.header, createdAt: writer.header.createdAt + 1 })).not.toBe(expected.headerDigest)
+    await reopened.close()
+    await expect(flushAndReadClosedInteractionEvent(ctx.sessionPersistence, writer, expected)).resolves.toMatchObject({
+      sessionId: m.id, eventSeq: 1, eventDigest: expected.eventDigest, checkpoint: 'writer-flushed',
+    })
+    await writer.close()
+    const restarted = new Context()
+    await restarted.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    try {
+      await expect(readClosedInteractionEvent(restarted.sessionPersistence, expected)).resolves.toMatchObject({
+        sessionId: m.id, eventSeq: 1, checkpoint: 'readback-only',
+      })
+      for (const wrong of [
+        { ...expected, sessionId: SessionId('other-session') },
+        { ...expected, headerDigest: '0'.repeat(64) },
+        { ...expected, eventSeq: 3 },
+        { ...expected, inheritedEventCount: 1 },
+        { ...expected, turnEndSeq: 4 },
+        { ...expected, turnEndDigest: '0'.repeat(64) },
+        { ...expected, eventDigest: '0'.repeat(64) },
+        { ...expected, turnEndSeq: 5000 },
+      ]) await expect(readClosedInteractionEvent(restarted.sessionPersistence, wrong)).resolves.toBeUndefined()
+      const abort = new AbortController()
+      abort.abort()
+      await expect(readClosedInteractionEvent(restarted.sessionPersistence, expected, abort.signal)).resolves.toBeUndefined()
+    } finally {
+      await restarted.fiber.dispose()
+    }
+  })
+
+  it('does not promote an outcome in an open turn or a torn closing record', async () => {
+    const m = meta('interaction-open', '/work')
+    const events = oneTurnLog()
+    const writer = await ctx.sessionPersistence.create(m)
+    await writer.append(events.slice(0, -1))
+    const expected = {
+      sessionId: m.id, headerDigest: interactionHeaderDigest(writer.header), inheritedEventCount: 0,
+      turnStartSeq: 0, eventSeq: 1, turnEndSeq: 5,
+      eventDigest: interactionEventDigest(events[1]), turnEndDigest: interactionEventDigest(events[5]),
+    }
+    await expect(flushAndReadClosedInteractionEvent(ctx.sessionPersistence, writer, expected)).resolves.toBeUndefined()
+    await writer.close()
+    await appendFile(rawLogPath(root, '/work', m.id), JSON.stringify(events[5]).slice(0, -3))
+    const restarted = new Context()
+    await restarted.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    try {
+      await expect(readClosedInteractionEvent(restarted.sessionPersistence, expected)).resolves.toBeUndefined()
+    } finally {
+      await restarted.fiber.dispose()
+    }
+  })
+
+  it('refuses a flush error, a wrong writer, or a read-only handle as durability evidence', async () => {
+    const m = meta('interaction-flush-failure', '/work')
+    const events = oneTurnLog()
+    const writer = await ctx.sessionPersistence.create(m)
+    await writer.append(events)
+    const expected = {
+      sessionId: m.id, headerDigest: interactionHeaderDigest(writer.header), inheritedEventCount: 0,
+      turnStartSeq: 0, eventSeq: 1, turnEndSeq: 5,
+      eventDigest: interactionEventDigest(events[1]), turnEndDigest: interactionEventDigest(events[5]),
+    }
+    const flush = vi.spyOn(writer, 'flush').mockRejectedValueOnce(new Error('fixture durability failure'))
+    await expect(flushAndReadClosedInteractionEvent(ctx.sessionPersistence, writer, expected)).resolves.toBeUndefined()
+    flush.mockRestore()
+    const other = await ctx.sessionPersistence.create(meta('interaction-other', '/work'))
+    await expect(flushAndReadClosedInteractionEvent(ctx.sessionPersistence, other, expected)).resolves.toBeUndefined()
+    await other.close()
+    await writer.flush()
+    const reader = await ctx.sessionPersistence.open(m.id, 'read')
+    await expect(flushAndReadClosedInteractionEvent(ctx.sessionPersistence, reader, expected)).resolves.toBeUndefined()
+    await reader.close()
+    await writer.close()
+  })
 
   it('lazy materialization: create() writes no file until the first append', async () => {
     const m = meta('lazy', '/work')

@@ -23,10 +23,21 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     userQuestions: UserQuestionService
   }
+
+  interface Events {
+    /**
+     * Continued question reply queued by the native service, not yet committed.
+     * @param reply - exact agent, question call, and generated message identity.
+     * @mode emit
+     */
+    'user-questions/reply-queued'(reply: {
+      readonly agent: Agent; readonly callId: ToolCallId; readonly messageId: MessageId
+    }): void
+  }
 }
 
 import type {
-  AskUserQuestionAnswer, AskUserQuestionRequestEvent, PendingUserQuestion,
+  AskUserQuestionAnswer, AskUserQuestionItem, AskUserQuestionRequestEvent, PendingUserQuestion,
 } from './types.ts'
 
 export type {
@@ -35,6 +46,39 @@ export type {
   UserQuestionState,
 } from './types.ts'
 export { isTimedAskUserQuestionSchema, TIMED_WAIT_PARAMETER } from './projection.ts'
+
+/** Host-only review of one exact continued question. Never a wire object. */
+export interface ContinuedInteractionReview {
+  readonly agent: Agent
+  readonly sessionId: string
+  readonly callId: ToolCallId
+  readonly cursor: number
+  readonly bodyJson: string
+  readonly expiresAt: number
+}
+export interface ContinuedInteractionIntent {
+  readonly review: ContinuedInteractionReview
+  readonly requestId: string
+  readonly confirmationDigest: string
+  readonly reservationDigest: string
+  readonly answerJson: string
+}
+export interface ContinuedInteractionAuthority {
+  readonly signal: AbortSignal
+  readonly mayReview: (review: ContinuedInteractionReview) => boolean
+  readonly verify: (intent: ContinuedInteractionIntent) => {
+    readonly intent: ContinuedInteractionIntent
+    readonly signal: AbortSignal
+    readonly expiresAt: number
+  } | undefined
+}
+export interface ContinuedInteractionPort {
+  readonly prepare: (agent: Agent, callId: ToolCallId) => ContinuedInteractionReview | undefined
+  readonly consume: (intent: ContinuedInteractionIntent) =>
+    | { readonly status: 'queued'; readonly requestId: string; readonly reservationDigest: string; readonly messageId: MessageId }
+    | { readonly status: 'refused' | 'unknown' }
+  readonly dispose: () => void
+}
 
 /** Request for a human answer. */
 export interface AskUserQuestionRequest extends AskUserQuestionRequestEvent {}
@@ -75,12 +119,43 @@ function restoreUserQuestionError(reason: unknown): unknown {
 
 type QueuedReply = { messageId: MessageId; claimedTurn?: number }
 
+/**
+ * Mediated v1 accepts only complete ordinary answers to the exact choices.
+ * Policy decisions, plan reviews, free-form input, unknown keys and ambiguous
+ * option labels remain native UI-only. This does not change normal UI behavior.
+ */
+function acceptsMediatedAnswer(questions: readonly AskUserQuestionItem[], value: unknown): value is AskUserQuestionAnswer {
+  if (questions.length < 1 || questions.length > 32 || !isRecord(value)
+    || Object.keys(value).length !== 1 || !Array.isArray(value.answers)
+    || value.answers.length !== questions.length) return false
+  const byId = new Map<string, AskUserQuestionItem>()
+  for (const question of questions) {
+    const labels = question.options?.map(option => option.label)
+    if (question.intent !== undefined || byId.has(question.id) || labels === undefined
+      || labels.length === 0 || new Set(labels).size !== labels.length) return false
+    byId.set(question.id, question)
+  }
+  for (const item of value.answers) {
+    if (!isRecord(item) || Object.keys(item).length !== 2 || typeof item.id !== 'string'
+      || !Array.isArray(item.selected) || !item.selected.every(label => typeof label === 'string')) return false
+    const question = byId.get(item.id)
+    if (question === undefined || item.selected.length === 0
+      || (!question.multiSelect && item.selected.length !== 1)
+      || new Set(item.selected).size !== item.selected.length
+      || !item.selected.every(label => question.options?.some(option => option.label === label))) return false
+    byId.delete(item.id)
+  }
+  return byId.size === 0
+}
+
 /** `ctx.userQuestions`: validation plus the scoped answerer waterfall. */
 export class UserQuestionService extends TypertRemoteService {
   static Config = z.object({})
   private userQuestionProjectionHandle: ProjectionHandle<UserQuestionProjectionState> | undefined
   private readonly waits = new Map<Agent, Map<ToolCallId, TimedQuestionWait>>()
   private readonly queuedReplies = new WeakMap<Session, Map<ToolCallId, QueuedReply>>()
+  private readonly forwardedQuestions = new WeakMap<object, { readonly current: () => boolean; readonly accepts: (value: unknown) => boolean }>()
+  private continuedInteractionRegistration: object | undefined
 
   constructor(ctx: Context) {
     super(ctx, 'userQuestions')
@@ -89,6 +164,7 @@ export class UserQuestionService extends TypertRemoteService {
         for (const wait of calls.values()) wait.close(abortedQuestion())
       }
       this.waits.clear()
+      this.continuedInteractionRegistration = undefined
     }, 'userQuestions: foreground waits')
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       const source = message.source
@@ -149,8 +225,114 @@ export class UserQuestionService extends TypertRemoteService {
     }
   }
 
+  /**
+   * Capture only the exact native request created by ask(), never a raw
+   * Cordis event carrying caller-supplied keys.
+   * @param request - actual forwarded native question request.
+   * @returns Host-only liveness and answer predicates, not authority.
+   */
+  captureForwardedQuestion(request: object): { readonly current: () => boolean; readonly accepts: (value: unknown) => boolean } | undefined {
+    return this.forwardedQuestions.get(request)
+  }
+
   private continued(agent: Agent): readonly PendingUserQuestion[] {
     return this.userQuestionProjectionHandle?.stateOf(agent.session).questions.active.filter(question => question.state === 'continued') ?? []
+  }
+
+  /** Register the existing trusted Host confirmation/reservation owner.
+   * No registration or operation is available through Remote reflection.
+   * @param authority - existing local authority, responsible for current grant,
+   * authenticated human confirmation and durable new reservation verification.
+   * @returns one revocable, exact-reference port; disabled without registration.
+   */
+  registerContinuedInteractionAuthority(authority: ContinuedInteractionAuthority): ContinuedInteractionPort {
+    if (this.continuedInteractionRegistration !== undefined || authority.signal.aborted) {
+      throw new Error('continued interaction authority unavailable')
+    }
+    const registration = {}
+    const signal = authority.signal
+    this.continuedInteractionRegistration = registration
+    const active = () => this.continuedInteractionRegistration === registration && this.ctx.fiber.uid !== null && !signal.aborted
+    const dispose = () => {
+      signal.removeEventListener('abort', dispose)
+      if (this.continuedInteractionRegistration === registration) this.continuedInteractionRegistration = undefined
+    }
+    signal.addEventListener('abort', dispose, { once: true })
+    this.ctx.effect(() => dispose, 'userQuestions: continued interaction authority')
+    const reviews = new WeakMap<ContinuedInteractionReview, Session>()
+    const mayReview = authority.mayReview.bind(authority)
+    const verify = authority.verify.bind(authority)
+    const inspect = (agent: Agent, callId: ToolCallId, session: Session) => {
+      if (!active() || agent.session !== session) return undefined
+      this.assertLiveRoot(agent)
+      const question = this.continued(agent).find(item => item.callId === callId)
+      if (question === undefined || this.hasQueuedReply(agent, callId)) return undefined
+      const bodyJson = JSON.stringify(question.questions)
+      if (Buffer.byteLength(bodyJson) > 16_384) return undefined
+      return { question, bodyJson, cursor: Number(session.seq) }
+    }
+    return Object.freeze({
+      prepare: (agent, callId) => {
+        try {
+          const session = agent.session
+          const inspected = inspect(agent, callId, session)
+          if (inspected === undefined || !Number.isSafeInteger(inspected.cursor)) return undefined
+          const review: ContinuedInteractionReview = Object.freeze({
+            agent, sessionId: session.id, callId, cursor: inspected.cursor,
+            bodyJson: inspected.bodyJson, expiresAt: Date.now() + 60_000,
+          })
+          if (mayReview(review) !== true) return undefined
+          const current = inspect(agent, callId, session)
+          if (current === undefined || current.cursor !== review.cursor || current.bodyJson !== review.bodyJson) return undefined
+          reviews.set(review, session)
+          return review
+        } catch (_error: unknown) {
+          return undefined
+        }
+      },
+      consume: supplied => {
+        const review = supplied.review
+        const session = reviews.get(review)
+        if (session === undefined) return { status: 'refused' } as const
+        reviews.delete(review)
+        let intent: ContinuedInteractionIntent
+        let answer: unknown
+        try {
+          intent = Object.freeze({ review, requestId: supplied.requestId, confirmationDigest: supplied.confirmationDigest,
+            reservationDigest: supplied.reservationDigest, answerJson: supplied.answerJson })
+          const before = inspect(review.agent, review.callId, session)
+          if (before === undefined || before.cursor !== review.cursor || before.bodyJson !== review.bodyJson
+            || session.id !== review.sessionId || Date.now() >= review.expiresAt
+            || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(intent.requestId)
+            || !/^[a-f0-9]{64}$/.test(intent.confirmationDigest) || !/^[a-f0-9]{64}$/.test(intent.reservationDigest)
+            || typeof intent.answerJson !== 'string' || Buffer.byteLength(intent.answerJson) > 16_384) return { status: 'refused' } as const
+          answer = JSON.parse(intent.answerJson)
+          if (JSON.stringify(answer) !== intent.answerJson || !acceptsMediatedAnswer(before.question.questions, answer)) return { status: 'refused' } as const
+          const permit = verify(intent)
+          if (permit === undefined || permit.intent !== intent || !(permit.signal instanceof AbortSignal)
+            || permit.signal.aborted || !Number.isSafeInteger(permit.expiresAt)
+            || permit.expiresAt > review.expiresAt || Date.now() >= permit.expiresAt) return { status: 'refused' } as const
+          const current = inspect(review.agent, review.callId, session)
+          if (current === undefined || current.cursor !== review.cursor || current.bodyJson !== review.bodyJson
+            || !acceptsMediatedAnswer(current.question.questions, answer) || JSON.stringify(answer) !== intent.answerJson
+            || !active() || permit.signal.aborted || Date.now() >= permit.expiresAt) return { status: 'refused' } as const
+          // Same synchronous queue slot as the owner UI, no yield or callback
+          // between final liveness/body validation and effect.
+          const messageId = this.queueContinuedAnswer(review.agent, review.callId, current.question, answer)
+          return { status: 'queued', requestId: intent.requestId, reservationDigest: intent.reservationDigest, messageId } as const
+        } catch (_error: unknown) {
+          return { status: 'unknown' } as const
+        }
+      },
+      dispose,
+    } satisfies ContinuedInteractionPort)
+  }
+
+  private hasQueuedReply(agent: Agent, callId: ToolCallId): boolean {
+    const matches = (message: UserMessage): boolean =>
+      message.source.kind === 'user-question-reply' && message.source.callId === callId
+    return this.queuedReplies.get(agent.session)?.has(callId) === true
+      || agent.inbox.nextTurn.some(matches) || agent.inbox.nextStep.some(matches)
   }
 
   /**
@@ -171,10 +353,13 @@ export class UserQuestionService extends TypertRemoteService {
     this.assertLiveRoot(agent)
     const question = this.continued(agent).find(item => item.callId === callId)
     if (question === undefined) return false
+    this.queueContinuedAnswer(agent, callId, question, answer)
+    return true
+  }
+
+  private queueContinuedAnswer(agent: Agent, callId: ToolCallId, question: PendingUserQuestion, answer: AskUserQuestionAnswer): MessageId {
     const queued = this.queuedReplies.get(agent.session)
-    const matches = (message: UserMessage): boolean =>
-      message.source.kind === 'user-question-reply' && message.source.callId === callId
-    if (queued?.has(callId) || agent.inbox.nextTurn.some(matches) || agent.inbox.nextStep.some(matches)) {
+    if (this.hasQueuedReply(agent, callId)) {
       throw new UserQuestionError('a reply is already queued for this question', 'REPLY_QUEUED')
     }
     // The gateway validated the batch's shape from the type; the model-facing
@@ -207,7 +392,14 @@ export class UserQuestionService extends TypertRemoteService {
       this.releaseReply(agent.session, callId, message.id)
       throw error
     }
-    return true
+    // Observe the message produced by this invocation, not a later inbox match.
+    try {
+      this.ctx.emit('user-questions/reply-queued', { agent, callId, messageId: message.id })
+    } catch (_error: unknown) {
+      // Observers cannot change the result of a successful native steer.
+      this.ctx.logger.warn('user-questions: reply queue observer failed')
+    }
+    return message.id
   }
 
   /**
@@ -342,13 +534,36 @@ export class UserQuestionService extends TypertRemoteService {
       'no user-questions answerer accepted the request',
       'NO_PROVIDER',
     ))
+    const forwarded = agent === undefined ? undefined : { ...request, agent }
+    if (forwarded !== undefined && agent !== undefined && forwarded.wait !== undefined) {
+      const callId = forwarded.wait.callId
+      const session = agent.session
+      this.forwardedQuestions.set(forwarded, {
+        current: () => {
+          try {
+            this.assertLiveRoot(agent)
+            if (!this.forwardedQuestions.has(forwarded) || agent.session !== session || forwarded.signal?.aborted) return false
+            const active = this.userQuestionProjectionHandle?.stateOf(session).questions.active.find(q => q.callId === callId)
+            if (active?.state !== 'open' || JSON.stringify(active.questions) !== JSON.stringify(forwarded.questions)) return false
+            if (forwarded.wait?.timed === true) {
+              const wait = this.waits.get(agent)?.get(callId)
+              return wait !== undefined && !wait.signal.aborted && Date.now() < wait.deadline
+            }
+            return true
+          } catch (_error: unknown) {
+            return false
+          }
+        },
+        accepts: value => acceptsMediatedAnswer(forwarded.questions, value),
+      })
+    }
     try {
-      return await (agent === undefined
+      return await (agent === undefined || forwarded === undefined
         ? this.ctx.waterfall('user-questions/request', request, noAnswerer)
         : this.ctx.waterfall(
           scopeTarget(agent, agent),
           'user-questions/request',
-          { ...request, agent },
+          forwarded,
           noAnswerer,
         ))
     } catch (error) {
@@ -358,6 +573,8 @@ export class UserQuestionService extends TypertRemoteService {
         throw abortedQuestion(error)
       }
       throw restored
+    } finally {
+      if (forwarded !== undefined) this.forwardedQuestions.delete(forwarded)
     }
   }
 }

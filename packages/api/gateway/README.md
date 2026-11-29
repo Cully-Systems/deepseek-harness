@@ -50,6 +50,10 @@ Host composition can register one application event source through `registerRemo
 
 A disposed Peer is refused before event-stream participation checks. `$events` and `$events/result` require `peer.interactions === 'answer'` for owner and non-owner alike; refusal returns `gateway/interactions-forbidden`. Only owner Peers receive forwarded waterfalls and may answer; a reply must belong to an event stream owned by the same Peer. `hasLiveClient()` checks uncancelled owner answering streams; non-owner broadcast streams and bare WebSockets do not count. Cancellation excludes a stream even while its iterator awaits cleanup. This synchronous observation does not guarantee delivery or Client provider readiness.
 
+For mediated approval the Host review additionally includes the original operation owner scope, and the same scope must remain current at consumption. Missing or changed scope refuses mediation; it never changes the existing Client event frame.
+
+A trusted Host source can opt in to winning owner delivery metadata through captureOwnerSelection. The Gateway reports the selected event, client generation and Peer in its internal result only, never in Client frames; cancelled or superseded deliveries cannot produce a second selection. Selection is not evidence that the owning service committed the result.
+
 <a id="client-service-clientremote-ctx-key-remote"></a>
 ## Client service: `ClientRemote` (ctx key: `remote`)
 

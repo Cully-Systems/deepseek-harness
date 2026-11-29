@@ -39,6 +39,10 @@ While the tool call is open, the only answer path is that request; a browser tha
 
 `UserQuestionService` owns each `TimedQuestionWait`, its cancellable Client claims, and its unattended timer. A claimed wait leaves countdown and focus/edit decisions to the Client. An unattended timeout aborts only the foreground request signal and returns pending, never aborting the Turn. The `userQuestions` projection records open, continued, and settled timed calls from existing Session events: native calls use the logged tool schema, while PTC sub-calls enter when their result is pending. The `answer` RPC validates one answer per question and accepts one queued reply per continued call; a second reply fails with `REPLY_QUEUED`. A discarded reply leaves the question answerable. A late batch stays in the projection because the original tool result contains the timeout, not that answer.
 
+A separately registered trusted Host authority can prepare and consume one exact continued-question review. It must verify the current grant, one-time human confirmation and newly committed reservation; the port rechecks the live root, Session cursor, question body, deadline and native inbox before using the same reply slot as the owner UI. The mediated result returns the generated message ID, not committed settlement. Without the local registration, the original Remote answer remains the only exposed path.
+
+After a successful native steer the Host-only user-questions/reply-queued observation identifies the exact Agent, call and generated message ID. It carries no answer content and does not establish admission or persistence; callers still require the exact recorded user/message and a successful durability checkpoint.
+
 <a id="model-experience"></a>
 ## Model Experience
 

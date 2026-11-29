@@ -1399,6 +1399,169 @@ describe('Typert Remote streams', () => {
     await unregister()
   })
 
+  it('reports only the winning owner delivery to an opted-in Host source', async () => {
+    const { ctx } = await setup(true)
+    const source = new RemoteEventSourceProbe()
+    const unregister = ctx.typertGateway.registerRemoteEvents(source.source, REMOTE_HOST)
+    const first = await openEventClient(ctx, 'owner-selection-a')
+    const second = await openEventClient(ctx, 'owner-selection-b')
+    const pending = pendingInvocation(ctx.extend())
+    source.push({ ...pending.dispatch, captureOwnerSelection: true })
+    await vi.waitFor(() => {
+      expect(deliveredInvocation(first)).toBeDefined()
+      expect(deliveredInvocation(second)).toBeDefined()
+    })
+    const firstFrame = deliveredInvocation(first)!
+    const secondFrame = deliveredInvocation(second)!
+    expect(firstFrame).not.toHaveProperty('ownerSelection')
+    expect(firstFrame).not.toHaveProperty('captureOwnerSelection')
+    expect(secondFrame.request).toEqual({ prompt: 'ship' })
+
+    await sendEventResult(second, secondFrame, { kind: 'result', value: 'same answer' })
+    await expect(pending.outcome).resolves.toMatchObject({
+      kind: 'result', value: 'same answer',
+      ownerSelection: {
+        eventId: secondFrame.eventId,
+        clientId: second.clientId,
+        peerId: expect.any(String),
+      },
+    })
+    await sendEventResult(first, firstFrame, { kind: 'result', value: 'same answer' })
+    expect(pending.resolve).toHaveBeenCalledTimes(1)
+    expect(pending.reject).not.toHaveBeenCalled()
+    first.socket.close()
+    second.socket.close()
+    await unregister()
+  })
+
+  it('consumes only a confirmed reservation for the exact delivered record, not an owner RPC', async () => {
+    const { ctx } = await setup(true)
+    const source = new RemoteEventSourceProbe()
+    const unregister = ctx.typertGateway.registerRemoteEvents(source.source, REMOTE_HOST)
+    const client = await openEventClient(ctx, 'mediated-winner')
+    const pending = pendingInvocation(ctx.extend())
+    const life = new AbortController()
+    const requestId = '00000000-0000-4000-8000-000000000001'
+    const confirmationDigest = 'a'.repeat(64)
+    const reservationDigest = 'b'.repeat(64)
+    let verified = 0
+    const port = ctx.typertGateway.registerHostInteractionAuthority({
+      signal: life.signal,
+      mayReview: () => true,
+      verify: intent => {
+        verified++
+        expect(intent.confirmationDigest).toBe(confirmationDigest)
+        expect(intent.reservationDigest).toBe(reservationDigest)
+        return { intent, signal: life.signal, expiresAt: intent.review.expiresAt }
+      },
+    })
+    source.push({ ...pending.dispatch, hostInteraction: {
+      kind: 'approval', id: 'audit-1', sessionId: 's-1',
+      approvalScope: () => '{"effect":"fixture operation"}',
+      cursor: () => 3, accepts: value => value === 'allowed-once',
+    } })
+    await vi.waitFor(() => { expect(deliveredInvocation(client)).toBeDefined() })
+    const frame = deliveredInvocation(client)!
+    expect(frame).not.toHaveProperty('hostInteraction')
+    expect(frame).not.toHaveProperty('mediatedSelection')
+    expect(port.prepare({}, 'audit-1', client.clientId)).toBeUndefined()
+    const review = port.prepare(pending.dispatch.context.subject, 'audit-1', client.clientId)!
+    expect(JSON.parse(review.bodyJson)).toEqual({request:{prompt:"ship"},operation:{effect:"fixture operation"}})
+    const intent = { review, requestId, confirmationDigest, reservationDigest, answerJson: '"allowed-once"' }
+    expect(port.consume({ ...intent, review: { ...review } })).toEqual({ status: 'refused' })
+    expect(verified).toBe(0)
+    expect(port.consume(intent)).toEqual({ status: 'selected', selection: {
+      eventId: frame.eventId, clientId: client.clientId, requestId, reservationDigest,
+    } })
+    await expect(pending.outcome).resolves.toEqual({ kind: 'result', value: 'allowed-once', mediatedSelection: {
+      eventId: frame.eventId, clientId: client.clientId, requestId, reservationDigest,
+    } })
+    expect(port.consume(intent)).toEqual({ status: 'refused' })
+    await sendEventResult(client, frame, { kind: 'result', value: 'allowed-once' })
+    expect(pending.resolve).toHaveBeenCalledOnce()
+    expect(verified).toBe(1)
+    life.abort()
+    client.socket.close()
+    await unregister()
+  })
+
+  it.each(['bad-answer', 'cursor', 'body', 'scope', 'revoke', 'no-permit', 'expired-permit', 'wrong-permit', 'verifier-error', 'ui-won'] as const)
+  ('refuses mediation without changing the native outcome: %s', async scenario => {
+    const { ctx } = await setup(true)
+    const source = new RemoteEventSourceProbe()
+    const unregister = ctx.typertGateway.registerRemoteEvents(source.source, REMOTE_HOST)
+    const client = await openEventClient(ctx, 'mediated-denial')
+    const pending = pendingInvocation(ctx.extend())
+    const life = new AbortController()
+    let cursor = 3
+    let operation = '{"effect":"fixture operation"}'
+    const port = ctx.typertGateway.registerHostInteractionAuthority({
+      signal: life.signal, mayReview: () => true,
+      verify: intent => {
+        if (scenario === 'verifier-error') throw new Error('fixture authority unavailable')
+        if (scenario === 'no-permit') return undefined
+        if (scenario === 'revoke') life.abort()
+        return {
+          intent: scenario === 'wrong-permit' ? { ...intent } : intent,
+          signal: life.signal,
+          expiresAt: scenario === 'expired-permit' ? 0 : intent.review.expiresAt,
+        }
+      },
+    })
+    source.push({ ...pending.dispatch, captureOwnerSelection: true, hostInteraction: {
+      kind: 'approval', id: 'audit-1', sessionId: 's-1',
+      approvalScope: () => operation,
+      cursor: () => cursor, accepts: value => value === 'allowed-once',
+    } })
+    await vi.waitFor(() => { expect(deliveredInvocation(client)).toBeDefined() })
+    const frame = deliveredInvocation(client)!
+    const review = port.prepare(pending.dispatch.context.subject, 'audit-1', client.clientId)!
+    expect(review).toBeDefined()
+    if (scenario === 'cursor') cursor++
+    if (scenario === 'body') Object.assign(pending.dispatch.request, { prompt: 'other' })
+    if (scenario === 'scope') operation = '{"effect":"different operation"}'
+    if (scenario === 'ui-won') await sendEventResult(client, frame, { kind: 'result', value: 'allowed-once' })
+    const intent = {
+      review, requestId: '00000000-0000-4000-8000-000000000002',
+      confirmationDigest: 'a'.repeat(64), reservationDigest: 'b'.repeat(64),
+      answerJson: scenario === 'bad-answer' ? '"always"' : '"allowed-once"',
+    }
+    expect(port.consume(intent)).toEqual({ status: scenario === 'verifier-error' ? 'unknown' : 'refused' })
+    expect(port.consume(intent)).toEqual({ status: 'refused' })
+    if (scenario !== 'ui-won') {
+      expect(pending.resolve).not.toHaveBeenCalled()
+      await sendEventResult(client, frame, { kind: 'result', value: 'allowed-once' })
+    }
+    await expect(pending.outcome).resolves.toMatchObject({
+      kind: 'result', value: 'allowed-once', ownerSelection: { eventId: frame.eventId, clientId: client.clientId },
+    })
+    expect(pending.resolve).toHaveBeenCalledOnce()
+    life.abort()
+    client.socket.close()
+    await unregister()
+  })
+
+  it('does not report an owner selection after native cancellation', async () => {
+    const { ctx } = await setup(true)
+    const source = new RemoteEventSourceProbe()
+    const unregister = ctx.typertGateway.registerRemoteEvents(source.source, REMOTE_HOST)
+    const client = await openEventClient(ctx, 'owner-selection-cancel')
+    const controller = new AbortController()
+    const pending = pendingInvocation(ctx.extend(), controller.signal)
+    source.push({ ...pending.dispatch, captureOwnerSelection: true })
+    await vi.waitFor(() => { expect(deliveredInvocation(client)).toBeDefined() })
+    const frame = deliveredInvocation(client)!
+    const reason = new Error('cancel exact pending request')
+    const rejected = expect(pending.outcome).rejects.toBe(reason)
+    controller.abort(reason)
+    await rejected
+    await sendEventResult(client, frame, { kind: 'result', value: 'same answer' })
+    expect(pending.resolve).not.toHaveBeenCalled()
+    expect(pending.reject).toHaveBeenCalledOnce()
+    client.socket.close()
+    await unregister()
+  })
+
   it('rejects the Host waterfall with the first Client listener rejection', async () => {
     const { ctx } = await setup(true)
     const source = new RemoteEventSourceProbe()
